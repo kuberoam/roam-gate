@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"regexp"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/kuberoam/roam-gate/internal/auth"
 	"github.com/kuberoam/roam-gate/internal/identity"
+	"github.com/kuberoam/roam-gate/internal/kube"
 	"github.com/kuberoam/roam-gate/internal/msg"
 	"github.com/kuberoam/roam-gate/internal/policy"
 	"github.com/kuberoam/roam-gate/internal/proxy"
@@ -379,6 +381,15 @@ func (s *Server) saveBinding(w http.ResponseWriter, r *http.Request, p *auth.Pri
 		fail(w, r, http.StatusBadRequest, err)
 		return
 	}
+	if id := in.CustomRoleID(); id != "" {
+		if _, err := s.st.Role(ctx, id); errors.Is(err, store.ErrNotFound) {
+			fail(w, r, http.StatusBadRequest, msg.New(msg.RoleUnknown))
+			return
+		} else if err != nil {
+			fail(w, r, 0, err)
+			return
+		}
+	}
 	if err := s.st.SaveBinding(ctx, &in); err != nil {
 		fail(w, r, 0, err)
 		return
@@ -402,6 +413,87 @@ func (s *Server) deleteBinding(w http.ResponseWriter, r *http.Request, p *auth.P
 	s.adminEvent(r, p, store.ActionBindingDelete, id, map[string]any{"before": old})
 	s.policy.Trigger()
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// ------------------------------------------------------------- custom roles
+
+func (s *Server) listRoles(w http.ResponseWriter, r *http.Request, _ *auth.Principal) {
+	rs, err := s.st.Roles(r.Context())
+	if err != nil {
+		fail(w, r, 0, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, append([]*store.CustomRole{}, rs...))
+}
+
+func (s *Server) saveRole(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	var in store.CustomRole
+	if err := readJSON(r, &in); err != nil {
+		badRequest(w, r, err)
+		return
+	}
+	ctx := r.Context()
+	action := store.ActionRoleCreate
+	var before *store.CustomRole
+	if id := r.PathValue("id"); id != "" {
+		old, err := s.st.Role(ctx, id)
+		if err != nil {
+			fail(w, r, 0, err)
+			return
+		}
+		in.ID, in.Created, in.CreatedBy, action, before = id, old.Created, old.CreatedBy, store.ActionRoleUpdate, old
+	} else {
+		in.ID, in.CreatedBy, in.Created = secure.Name(), p.Name(), time.Time{}
+	}
+	if err := policy.ValidateRole(&in); err != nil {
+		fail(w, r, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.st.SaveRole(ctx, &in); err != nil {
+		fail(w, r, conflict(err), err)
+		return
+	}
+	s.adminEvent(r, p, action, in.Name, map[string]any{"before": before, "after": in})
+	s.policy.Trigger()
+	writeJSON(w, http.StatusOK, in)
+}
+
+// conflict is the status for a role that clashes with what is there; 0 lets
+// fail pick one.
+func conflict(err error) int {
+	if c := msg.CodeOf(err); c == msg.RoleNameTaken || c == msg.RoleInUse {
+		return http.StatusConflict
+	}
+	return 0
+}
+
+func (s *Server) deleteRole(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
+	ctx := r.Context()
+	old, err := s.st.Role(ctx, r.PathValue("id"))
+	if err == nil {
+		err = s.st.DeleteRole(ctx, old.ID)
+	}
+	if err != nil {
+		fail(w, r, conflict(err), err)
+		return
+	}
+	s.adminEvent(r, p, store.ActionRoleDelete, old.Name, map[string]any{"before": old})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// previewRole says what a role being written would cover, without saving it.
+func (s *Server) previewRole(w http.ResponseWriter, r *http.Request, _ *auth.Principal) {
+	var in store.CustomRole
+	if err := readJSON(r, &in); err != nil {
+		badRequest(w, r, err)
+		return
+	}
+	out, err := s.policy.Preview(r.Context(), &in, msg.Lang(r))
+	if err != nil {
+		fail(w, r, 0, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // ----------------------------------------------------------------- sessions
@@ -463,7 +555,8 @@ func (s *Server) queryAudit(w http.ResponseWriter, r *http.Request, _ *auth.Prin
 
 // ------------------------------------------------------------------ cluster
 
-// clusterRoles lists ClusterRoles a binding can grant (system ones hidden).
+// clusterRoles lists ClusterRoles a binding can grant (system ones and those
+// made for custom roles hidden).
 func (s *Server) clusterRoles(w http.ResponseWriter, r *http.Request, _ *auth.Principal) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
@@ -474,7 +567,7 @@ func (s *Server) clusterRoles(w http.ResponseWriter, r *http.Request, _ *auth.Pr
 	}
 	out := []string{}
 	for _, x := range list.Items {
-		if !strings.HasPrefix(x.Name, "system:") {
+		if !strings.HasPrefix(x.Name, "system:") && x.Labels[kube.LabelCustomRole] == "" {
 			out = append(out, x.Name)
 		}
 	}

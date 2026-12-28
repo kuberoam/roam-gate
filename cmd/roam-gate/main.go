@@ -62,11 +62,11 @@ func run() error {
 	defer rec.Close()
 
 	sessions := auth.NewSessions(st, cfg.SessionTTL, cfg.AdminToken, cfg.AdminUsers, cfg.AdminGroups)
-	px, err := proxy.New(kc.Host(), transport, sessions, policy.NewGrants(st, policy.WatchRBAC(ctx, kc)), rec, cfg.AuditLevel)
+	rc := policy.New(kc, st, cfg.ReconcileInterval, cfg.ExternalURL, cfg.Namespace)
+	px, err := proxy.New(kc.Host(), transport, sessions, policy.NewGrants(st, policy.WatchRBAC(ctx, kc), rc.Resolved()), rec, cfg.AuditLevel)
 	if err != nil {
 		return err
 	}
-	rc := policy.New(kc, st, cfg.ReconcileInterval, cfg.ExternalURL)
 	rcDone := make(chan struct{})
 	go func() {
 		rc.Run(ctx) // gives the cluster lock up on its way out

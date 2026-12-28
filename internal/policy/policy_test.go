@@ -37,7 +37,7 @@ func setup(t *testing.T, objs ...any) (*Reconciler, *store.Store, *fake.Clientse
 		}
 	}
 	kc := &kube.Client{RBAC: cs.RbacV1(), Core: cs.CoreV1(), WatchListSemantics: cs}
-	return New(kc, st, time.Minute, "https://gate.test"), st, cs
+	return New(kc, st, time.Minute, "https://gate.test", "roam-system"), st, cs
 }
 
 func TestReconcileCreatesRepairsAndCleansUp(t *testing.T) {
@@ -236,7 +236,7 @@ func TestGrantedNamespaces(t *testing.T) {
 		{ID: "4", SubjectKind: store.SubjectUser, Subject: "bob@corp.com", Scope: store.ScopeNamespaces, Namespaces: []string{"d"}},
 		{ID: "5", SubjectKind: store.SubjectK8sGroup, Subject: "ops", Scope: store.ScopeNamespaces, Namespaces: []string{"e"}},
 	}
-	got := GrantedNamespaces(bs, "roam:alice@corp.com", []string{"roam:google:dev", "roam:authenticated", "ops"})
+	got := GrantedNamespaces(bs, &Resolved{}, "roam:alice@corp.com", []string{"roam:google:dev", "roam:authenticated", "ops"})
 	if strings.Join(got, ",") != "a,b,c,e" {
 		t.Fatalf("got %v", got)
 	}
@@ -244,7 +244,7 @@ func TestGrantedNamespaces(t *testing.T) {
 
 func TestGrantsRereadWhenBindingsChange(t *testing.T) {
 	_, st, _ := setup(t)
-	g := NewGrants(st, nil)
+	g := NewGrants(st, nil, &Resolved{})
 	ctx := context.Background()
 	save := func(id string, nss ...string) {
 		if err := st.SaveBinding(ctx, &store.Binding{ID: id, SubjectKind: store.SubjectUser, Subject: "alice@corp.com", Role: "view", Scope: store.ScopeNamespaces, Namespaces: nss}); err != nil {

@@ -1,6 +1,8 @@
 # Gate acts for signed-in people by impersonation: the API server applies their
-# RBAC. It writes only the (Cluster)RoleBindings it owns (labelled
-# kuberoam.dev/managed-by=roam-gate) — bind lets it reference any ClusterRole.
+# RBAC. It writes only the (Cluster)RoleBindings and custom (Cluster)Roles it
+# owns (labelled kuberoam.dev/managed-by=roam-gate). bind lets it reference any
+# ClusterRole; escalate lets it write a custom role's rules without holding
+# them itself.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -18,11 +20,22 @@ rules:
     resources: [clusterrolebindings, rolebindings]
     verbs: [get, list, watch, create, update, patch, delete]
   - apiGroups: [rbac.authorization.k8s.io]
-    resources: [clusterroles]
-    verbs: [get, list, watch, bind]
+    resources: [clusterroles, roles]
+    verbs: [get, list, watch, create, update, patch, delete, bind, escalate]
   - apiGroups: [""]
     resources: [namespaces]
-    verbs: [get, list]
+    verbs: [get, list, watch]
+  # Custom roles limited to some apps: which workloads and pods those are. Gate
+  # asks for names and owners only, and only while such a role exists.
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, daemonsets, replicasets]
+    verbs: [list, watch]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

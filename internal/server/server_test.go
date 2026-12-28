@@ -126,7 +126,7 @@ func TestSignInProxyAndAudit(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset()
 	kc := &kube.Client{Config: &rest.Config{Host: api.URL}, RBAC: cs.RbacV1(), Core: cs.CoreV1()}
-	gate.Config.Handler = New(Deps{Config: cfg, Store: st, Kube: kc, Recorder: rec, Sessions: sessions, Policy: policy.New(kc, st, time.Minute, cfg.ExternalURL), Proxy: px})
+	gate.Config.Handler = New(Deps{Config: cfg, Store: st, Kube: kc, Recorder: rec, Sessions: sessions, Policy: policy.New(kc, st, time.Minute, cfg.ExternalURL, "roam-system"), Proxy: px})
 	gate.Start()
 	defer gate.Close()
 
@@ -402,7 +402,7 @@ func TestLoginFromTheApp(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset()
 	kc := &kube.Client{Config: &rest.Config{Host: "http://127.0.0.1:1"}, RBAC: cs.RbacV1(), Core: cs.CoreV1()}
-	h := New(Deps{Config: cfg, Store: st, Kube: kc, Recorder: rec, Sessions: sessions, Policy: policy.New(kc, st, time.Minute, cfg.ExternalURL), Proxy: px})
+	h := New(Deps{Config: cfg, Store: st, Kube: kc, Recorder: rec, Sessions: sessions, Policy: policy.New(kc, st, time.Minute, cfg.ExternalURL, "roam-system"), Proxy: px})
 	get := func(path string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
@@ -493,4 +493,69 @@ func TestLocalGroups(t *testing.T) {
 	if groups, _ := st.LocalGroupsOf(context.Background(), "alice@corp.com"); len(groups) != 0 {
 		t.Fatalf("still a member: %v", groups)
 	}
+}
+
+// Custom roles over the wire: empty lists are [], errors carry their code,
+// a role in use isn't deleted, and a binding needs one that exists.
+func TestCustomRolesAPI(t *testing.T) {
+	st, err := store.Open(t.TempDir(), make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := &config.Config{SecretKey: make([]byte, 32), AdminToken: "bootstrap-admin-token"}
+	cs := fake.NewSimpleClientset()
+	kc := &kube.Client{RBAC: cs.RbacV1(), Core: cs.CoreV1()}
+	gate := httptest.NewServer(New(Deps{Config: cfg, Store: st, Kube: kc, Recorder: audit.New(st, nil), Policy: policy.New(kc, st, time.Minute, "", "roam-system"),
+		Sessions: auth.NewSessions(st, time.Hour, cfg.AdminToken, nil, nil), Proxy: &proxy.Proxy{}}))
+	defer gate.Close()
+	call := func(want int, method, path, body string) string {
+		t.Helper()
+		req, _ := http.NewRequest(method, gate.URL+path, strings.NewReader(body))
+		if want != 401 {
+			req.Header.Set("Authorization", "Bearer bootstrap-admin-token")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != want {
+			t.Fatalf("%s %s: %d %s", method, path, resp.StatusCode, b)
+		}
+		return strings.TrimSpace(string(b))
+	}
+	call(401, "GET", "/api/v1/roles", "")
+	if got := call(200, "GET", "/api/v1/roles", ""); got != "[]" {
+		t.Fatalf("no roles: %s", got)
+	}
+	var role store.CustomRole
+	raw := call(200, "POST", "/api/v1/roles", `{"name":"Team A","namespaces":["team-a-.*"]}`)
+	if strings.Contains(raw, "null") {
+		t.Fatalf("null on the wire: %s", raw)
+	}
+	json.Unmarshal([]byte(raw), &role)
+	if strings.Contains(call(200, "GET", "/api/v1/roles", ""), "null") {
+		t.Fatal("null in the list")
+	}
+	if got := call(400, "POST", "/api/v1/roles", `{"name":"x","namespaces":["("]}`); !strings.Contains(got, "role.patternInvalid") {
+		t.Fatal(got)
+	}
+	call(409, "POST", "/api/v1/roles", `{"name":"team a","namespaces":["x"]}`)
+	call(200, "PUT", "/api/v1/roles/"+role.ID, `{"name":"Team A","namespaces":["team-a"],"can":["exec"]}`)
+	call(404, "PUT", "/api/v1/roles/nope", `{"name":"x","namespaces":["x"]}`)
+	call(400, "POST", "/api/v1/roles/preview", `{"namespaces":[]}`)
+
+	if got := call(400, "POST", "/api/v1/bindings", `{"subjectKind":"user","subject":"a@b.c","role":"custom:nope","scope":"role"}`); !strings.Contains(got, "role.unknown") {
+		t.Fatal(got)
+	}
+	var b store.Binding
+	json.Unmarshal([]byte(call(200, "POST", "/api/v1/bindings", `{"subjectKind":"user","subject":"a@b.c","role":"custom:`+role.ID+`","scope":"role"}`)), &b)
+	if got := call(409, "DELETE", "/api/v1/roles/"+role.ID, ""); !strings.Contains(got, "role.inUse") {
+		t.Fatal(got)
+	}
+	call(204, "DELETE", "/api/v1/bindings/"+b.ID, "")
+	call(204, "DELETE", "/api/v1/roles/"+role.ID, "")
+	call(404, "DELETE", "/api/v1/roles/"+role.ID, "")
 }

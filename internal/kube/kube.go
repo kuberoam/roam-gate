@@ -12,6 +12,7 @@ import (
 
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	rbacv1client "k8s.io/client-go/kubernetes/typed/rbac/v1"
+	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
@@ -25,8 +26,10 @@ const (
 	// LabelInstance names the Gate (store.InstanceID) that made an object:
 	// a Gate deletes only its own, whatever else carries Gate's labels.
 	LabelInstance = "kuberoam.dev/gate-instance"
-	AnnoSubject   = "kuberoam.dev/subject"
-	AnnoNote      = "kuberoam.dev/note"
+	// LabelCustomRole marks the Roles and ClusterRoles made for a custom role.
+	LabelCustomRole = "kuberoam.dev/custom-role"
+	AnnoSubject     = "kuberoam.dev/subject"
+	AnnoNote        = "kuberoam.dev/note"
 )
 
 // Client holds the REST config and the typed clients Gate uses.
@@ -34,6 +37,9 @@ type Client struct {
 	Config *rest.Config
 	RBAC   rbacv1client.RbacV1Interface
 	Core   corev1client.CoreV1Interface
+	// Meta lists apps and pods by name and labels only, for custom roles
+	// limited to some apps.
+	Meta metadata.Interface
 	// WatchListSemantics is what tells informers whether the client can
 	// stream an initial list (cache.ToListWatcherWithWatchListSemantics):
 	// nil for a real cluster, the fake clientset in tests.
@@ -65,7 +71,11 @@ func New(kubeconfig string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{Config: cfg, RBAC: rb, Core: core}, nil
+	md, err := metadata.NewForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{Config: cfg, RBAC: rb, Core: core, Meta: md}, nil
 }
 
 // Transport authenticates as Gate's service account (the token file is
@@ -94,3 +104,6 @@ func (c *Client) Host() string { return c.Config.Host }
 // ManagedSelector selects the objects Gate created for bindings — never
 // Gate's own install objects, which carry no binding label.
 func ManagedSelector() string { return LabelManagedBy + "=" + ManagedBy + "," + LabelBinding }
+
+// CustomRoleSelector selects the Roles and ClusterRoles Gate made for custom roles.
+func CustomRoleSelector() string { return LabelManagedBy + "=" + ManagedBy + "," + LabelCustomRole }

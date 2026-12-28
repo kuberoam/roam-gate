@@ -6,7 +6,8 @@
 // what was edited by hand, and deletes this Gate's objects no binding asks
 // for. Objects without the label, or made by another Gate, are never
 // deleted; one made before instance IDs existed is adopted when it belongs
-// to one of this Gate's bindings. Only one Gate acts at a time (lock.go).
+// to one of this Gate's bindings. A binding of a custom role gets a
+// RoleBinding wherever the role applies (roles.go). Only one Gate acts at a time (lock.go).
 package policy
 
 import (
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -44,13 +46,14 @@ type Status struct {
 	Objects []string  `json:"objects,omitempty"` // what exists for it in the cluster
 	Checked time.Time `json:"checked"`
 	errs    []error
+	notes   []error // worth saying, but nothing is wrong
 }
 
 // Localized is the status with its message in lang.
 func (s Status) Localized(lang string) Status {
-	parts := make([]string, len(s.errs))
-	for i, e := range s.errs {
-		parts[i] = msg.Localize(lang, e)
+	parts := []string{}
+	for _, e := range slices.Concat(s.errs, s.notes) {
+		parts = append(parts, msg.Localize(lang, e))
 	}
 	s.Message = strings.Join(parts, "; ")
 	return s
@@ -63,15 +66,24 @@ type Reconciler struct {
 	self     string // Gate's external URL, shown to a second Gate (lock.go)
 	kick     chan struct{}
 
+	namespace string // Gate's own, for custom roles (roles.go)
+	inv       *inventory
+	resolved  *Resolved
+
 	mu      sync.Mutex
 	status  map[string]Status
 	last    time.Time
 	lastErr string
 }
 
-func New(kc *kube.Client, st *store.Store, interval time.Duration, self string) *Reconciler {
-	return &Reconciler{kc: kc, st: st, interval: interval, self: self, kick: make(chan struct{}, 1), status: map[string]Status{}}
+func New(kc *kube.Client, st *store.Store, interval time.Duration, self, namespace string) *Reconciler {
+	r := &Reconciler{kc: kc, st: st, interval: interval, self: self, namespace: namespace, kick: make(chan struct{}, 1), status: map[string]Status{}, resolved: &Resolved{}}
+	r.inv = &inventory{meta: kc.Meta, trigger: r.Trigger}
+	return r
 }
+
+// Resolved is where bindings of custom roles apply, for Grants.
+func (r *Reconciler) Resolved() *Resolved { return r.resolved }
 
 // Trigger asks for a reconcile soon (after a binding changed).
 func (r *Reconciler) Trigger() {
@@ -119,12 +131,13 @@ func (r *Reconciler) Run(ctx context.Context) {
 }
 
 // watch runs label-filtered informers on Gate's ClusterRoleBindings and
-// RoleBindings. Their events only trigger a reconcile — which reads the API
+// RoleBindings, and the roles made for custom roles. Their events only trigger a reconcile — which reads the API
 // itself, so it never acts on a cache that hasn't caught up with Gate's own
 // writes — and an edit by hand is undone within a second instead of at the
 // next tick. Without watch permission Gate falls back to the timer alone.
 func (r *Reconciler) watch(ctx context.Context) {
 	filter := func(o *metav1.ListOptions) { o.LabelSelector = kube.ManagedSelector() }
+	roles := func(o *metav1.ListOptions) { o.LabelSelector = kube.CustomRoleSelector() }
 	trigger := cache.ResourceEventHandlerFuncs{
 		AddFunc:    func(any) { r.Trigger() },
 		UpdateFunc: func(any, any) { r.Trigger() },
@@ -161,6 +174,27 @@ func (r *Reconciler) watch(ctx context.Context) {
 		WatchFuncWithContext: func(ctx context.Context, o metav1.ListOptions) (watch.Interface, error) {
 			filter(&o)
 			return rbs.Watch(ctx, o)
+		},
+	})
+	crs, rs := r.kc.RBAC.ClusterRoles(), r.kc.RBAC.Roles("")
+	start("ClusterRoles", &rbacv1.ClusterRole{}, &cache.ListWatch{
+		ListWithContextFunc: func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) {
+			roles(&o)
+			return crs.List(ctx, o)
+		},
+		WatchFuncWithContext: func(ctx context.Context, o metav1.ListOptions) (watch.Interface, error) {
+			roles(&o)
+			return crs.Watch(ctx, o)
+		},
+	})
+	start("Roles", &rbacv1.Role{}, &cache.ListWatch{
+		ListWithContextFunc: func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) {
+			roles(&o)
+			return rs.List(ctx, o)
+		},
+		WatchFuncWithContext: func(ctx context.Context, o metav1.ListOptions) (watch.Interface, error) {
+			roles(&o)
+			return rs.Watch(ctx, o)
 		},
 	})
 }
@@ -217,6 +251,11 @@ func Validate(b *store.Binding) error {
 	switch b.Scope {
 	case store.ScopeCluster:
 		b.Namespaces = nil
+	case store.ScopeRole:
+		b.Namespaces = nil
+		if b.CustomRoleID() == "" {
+			return msg.New(msg.ScopeInvalid)
+		}
 	case store.ScopeNamespaces:
 		b.Namespaces = slices.Compact(slices.Sorted(slices.Values(b.Namespaces)))
 		if len(b.Namespaces) == 0 {
@@ -331,6 +370,14 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		status[id] = s
 	}
 
+	x, err := r.expandRoles(ctx, instance, bindings)
+	if err != nil {
+		return r.fail(err)
+	}
+	resolved := map[string][]string{}
+	granting := map[string][]string{} // custom role ID → the bindings of it
+	keep := map[string]bool{}         // bindings and custom roles whose objects stay as they are
+
 	wantCRB := map[string]*rbacv1.ClusterRoleBinding{}
 	wantRB := map[string]*rbacv1.RoleBinding{} // "ns/name"
 	owner := map[string]string{}               // object key → binding ID
@@ -342,16 +389,53 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		}
 		ref := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: b.Role}
 		name := ObjectPrefix + b.ID
+		namespaces := b.Namespaces
+		if id := b.CustomRoleID(); id != "" {
+			granting[id] = append(granting[id], b.ID)
+			err := x.errs[id]
+			known := false
+			if ref, known = x.refs[id]; !known && err == nil {
+				err = msg.New(msg.RoleUnknown)
+			}
+			if err != nil {
+				// A passing failure to list apps mustn't take access away.
+				if x.errs[id] != nil {
+					keep[b.ID], keep[id] = true, true
+					resolved[b.ID] = r.resolved.get(b.ID)
+				}
+				note(b.ID, "", err)
+				continue
+			}
+			namespaces = x.namespaces[id]
+			resolved[b.ID] = namespaces
+			if len(namespaces) == 0 {
+				s := status[b.ID]
+				s.notes = append(s.notes, msg.New(msg.RoleNoMatch))
+				status[b.ID] = s
+			}
+		}
 		if b.Scope == store.ScopeCluster {
 			wantCRB[name] = &rbacv1.ClusterRoleBinding{ObjectMeta: meta(b, instance, name, ""), RoleRef: ref, Subjects: []rbacv1.Subject{subj}}
 			owner["crb/"+name] = b.ID
 			continue
 		}
-		for _, ns := range b.Namespaces {
+		for _, ns := range namespaces {
 			key := ns + "/" + name
 			wantRB[key] = &rbacv1.RoleBinding{ObjectMeta: meta(b, instance, name, ns), RoleRef: ref, Subjects: []rbacv1.Subject{subj}}
 			owner["rb/"+key] = b.ID
 		}
+	}
+
+	r.resolved.set(resolved) // before the bindings change: Grants reads both
+	noteRole := func(id, obj string, err error) {
+		if err != nil {
+			for _, b := range granting[id] {
+				note(b, "", msg.Wrap(msg.RoleSyncFailed, err, "object", obj))
+			}
+		}
+	}
+	if err := r.syncRoles(ctx, instance, x, keep, noteRole); err != nil {
+		return r.fail(err)
 	}
 
 	sel := metav1.ListOptions{LabelSelector: kube.ManagedSelector()}
@@ -360,11 +444,12 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		return r.fail(msg.Wrap(msg.RBACListFailed, err, "what", "ClusterRoleBindings"))
 	}
 	crbAPI := r.kc.RBAC.ClusterRoleBindings()
-	syncObjects(ctx, instance, "ClusterRoleBinding", "crb/", crbs.Items, wantCRB, owner, note, rbacOps[rbacv1.ClusterRoleBinding]{
+	syncObjects(ctx, instance, "ClusterRoleBinding", crbs.Items, wantCRB, keep, func(key, obj string, err error) { note(owner["crb/"+key], obj, err) }, rbacOps[rbacv1.ClusterRoleBinding]{
 		key:      func(o *rbacv1.ClusterRoleBinding) string { return o.Name },
 		meta:     func(o *rbacv1.ClusterRoleBinding) *metav1.ObjectMeta { return &o.ObjectMeta },
-		roleRef:  func(o *rbacv1.ClusterRoleBinding) rbacv1.RoleRef { return o.RoleRef },
-		subjects: func(o *rbacv1.ClusterRoleBinding) *[]rbacv1.Subject { return &o.Subjects },
+		recreate: func(have, want *rbacv1.ClusterRoleBinding) bool { return have.RoleRef != want.RoleRef },
+		same:     func(have, want *rbacv1.ClusterRoleBinding) bool { return slices.Equal(have.Subjects, want.Subjects) },
+		set:      func(have, want *rbacv1.ClusterRoleBinding) { have.Subjects = want.Subjects },
 		create: func(ctx context.Context, o *rbacv1.ClusterRoleBinding) error {
 			_, err := crbAPI.Create(ctx, o, metav1.CreateOptions{})
 			return err
@@ -382,11 +467,12 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 	if err != nil {
 		return r.fail(msg.Wrap(msg.RBACListFailed, err, "what", "RoleBindings"))
 	}
-	syncObjects(ctx, instance, "RoleBinding", "rb/", rbs.Items, wantRB, owner, note, rbacOps[rbacv1.RoleBinding]{
+	syncObjects(ctx, instance, "RoleBinding", rbs.Items, wantRB, keep, func(key, obj string, err error) { note(owner["rb/"+key], obj, err) }, rbacOps[rbacv1.RoleBinding]{
 		key:      func(o *rbacv1.RoleBinding) string { return o.Namespace + "/" + o.Name },
 		meta:     func(o *rbacv1.RoleBinding) *metav1.ObjectMeta { return &o.ObjectMeta },
-		roleRef:  func(o *rbacv1.RoleBinding) rbacv1.RoleRef { return o.RoleRef },
-		subjects: func(o *rbacv1.RoleBinding) *[]rbacv1.Subject { return &o.Subjects },
+		recreate: func(have, want *rbacv1.RoleBinding) bool { return have.RoleRef != want.RoleRef },
+		same:     func(have, want *rbacv1.RoleBinding) bool { return slices.Equal(have.Subjects, want.Subjects) },
+		set:      func(have, want *rbacv1.RoleBinding) { have.Subjects = want.Subjects },
 		create: func(ctx context.Context, o *rbacv1.RoleBinding) error {
 			_, err := r.kc.RBAC.RoleBindings(o.Namespace).Create(ctx, o, metav1.CreateOptions{})
 			if apierrors.IsNotFound(err) {
@@ -420,27 +506,99 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 	return nil
 }
 
-// rbacOps adapts ClusterRoleBindings and RoleBindings to one sync routine.
+// syncRoles makes the Roles and ClusterRoles of custom roles match x.
+func (r *Reconciler) syncRoles(ctx context.Context, instance string, x *expanded, keep map[string]bool, note func(roleID, obj string, err error)) error {
+	sel := metav1.ListOptions{LabelSelector: kube.CustomRoleSelector()}
+	crAPI := r.kc.RBAC.ClusterRoles()
+	crs, err := crAPI.List(ctx, sel)
+	if err != nil {
+		return msg.Wrap(msg.RBACListFailed, err, "what", "ClusterRoles")
+	}
+	roleOf := map[string]string{} // object key → custom role ID
+	for k, o := range x.clusterRoles {
+		roleOf[k] = o.Labels[kube.LabelCustomRole]
+	}
+	for k, o := range x.roles {
+		roleOf[k] = o.Labels[kube.LabelCustomRole]
+	}
+	noteKey := func(key, obj string, err error) { note(roleOf[key], obj, err) }
+	syncObjects(ctx, instance, "ClusterRole", crs.Items, x.clusterRoles, keep, noteKey, rbacOps[rbacv1.ClusterRole]{
+		key:  func(o *rbacv1.ClusterRole) string { return o.Name },
+		meta: func(o *rbacv1.ClusterRole) *metav1.ObjectMeta { return &o.ObjectMeta },
+		// The rules of one put together by aggregation are the API server's.
+		same: func(have, want *rbacv1.ClusterRole) bool {
+			return equality.Semantic.DeepEqual(have.AggregationRule, want.AggregationRule) &&
+				(want.AggregationRule != nil || equality.Semantic.DeepEqual(have.Rules, want.Rules))
+		},
+		set: func(have, want *rbacv1.ClusterRole) {
+			have.AggregationRule = want.AggregationRule
+			if want.AggregationRule == nil {
+				have.Rules = want.Rules
+			}
+		},
+		create: func(ctx context.Context, o *rbacv1.ClusterRole) error {
+			_, err := crAPI.Create(ctx, o, metav1.CreateOptions{})
+			return err
+		},
+		update: func(ctx context.Context, o *rbacv1.ClusterRole) error {
+			_, err := crAPI.Update(ctx, o, metav1.UpdateOptions{})
+			return err
+		},
+		delete: func(ctx context.Context, o *rbacv1.ClusterRole) error {
+			return crAPI.Delete(ctx, o.Name, metav1.DeleteOptions{})
+		},
+	})
+	rs, err := r.kc.RBAC.Roles("").List(ctx, sel)
+	if err != nil {
+		return msg.Wrap(msg.RBACListFailed, err, "what", "Roles")
+	}
+	syncObjects(ctx, instance, "Role", rs.Items, x.roles, keep, noteKey, rbacOps[rbacv1.Role]{
+		key:  func(o *rbacv1.Role) string { return o.Namespace + "/" + o.Name },
+		meta: func(o *rbacv1.Role) *metav1.ObjectMeta { return &o.ObjectMeta },
+		same: func(have, want *rbacv1.Role) bool { return equality.Semantic.DeepEqual(have.Rules, want.Rules) },
+		set:  func(have, want *rbacv1.Role) { have.Rules = want.Rules },
+		create: func(ctx context.Context, o *rbacv1.Role) error {
+			_, err := r.kc.RBAC.Roles(o.Namespace).Create(ctx, o, metav1.CreateOptions{})
+			return err
+		},
+		update: func(ctx context.Context, o *rbacv1.Role) error {
+			_, err := r.kc.RBAC.Roles(o.Namespace).Update(ctx, o, metav1.UpdateOptions{})
+			return err
+		},
+		delete: func(ctx context.Context, o *rbacv1.Role) error {
+			return r.kc.RBAC.Roles(o.Namespace).Delete(ctx, o.Name, metav1.DeleteOptions{})
+		},
+	})
+	return nil
+}
+
+// rbacOps adapts each kind of RBAC object to one sync routine.
 type rbacOps[T any] struct {
 	key                    func(*T) string
 	meta                   func(*T) *metav1.ObjectMeta
-	roleRef                func(*T) rbacv1.RoleRef
-	subjects               func(*T) *[]rbacv1.Subject
+	recreate               func(have, want *T) bool // nil: never
+	same                   func(have, want *T) bool
+	set                    func(have, want *T)
 	create, update, delete func(context.Context, *T) error
 }
 
 // syncObjects makes the existing Gate objects of one kind match want: this
-// Gate's stale ones are deleted, edited ones repaired (a changed roleRef is
-// immutable, so recreated), missing ones created. want is consumed.
-func syncObjects[T any](ctx context.Context, instance, kind, ownerPrefix string, have []T, want map[string]*T, owner map[string]string,
-	note func(id, obj string, err error), ops rbacOps[T]) {
+// Gate's stale ones are deleted, except those of a binding or custom role in
+// keep; edited ones are repaired (a changed roleRef is immutable, so
+// recreated), missing ones created. want is consumed.
+func syncObjects[T any](ctx context.Context, instance, kind string, have []T, want map[string]*T, keep map[string]bool,
+	note func(key, obj string, err error), ops rbacOps[T]) {
 	for i := range have {
 		obj := &have[i]
 		key := ops.key(obj)
 		w, ok := want[key]
 		if !ok {
-			if ops.meta(obj).Labels[kube.LabelInstance] != instance {
+			labels := ops.meta(obj).Labels
+			if labels[kube.LabelInstance] != instance {
 				continue // another Gate's, or from before instance IDs: not ours to delete
+			}
+			if keep[labels[kube.LabelBinding]] || keep[labels[kube.LabelCustomRole]] {
+				continue
 			}
 			if err := ops.delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
 				slog.Warn("deleting stale "+kind, "key", key, "err", err)
@@ -450,19 +608,20 @@ func syncObjects[T any](ctx context.Context, instance, kind, ownerPrefix string,
 		delete(want, key)
 		var err error
 		switch {
-		case ops.roleRef(obj) != ops.roleRef(w):
+		case ops.recreate != nil && ops.recreate(obj, w):
 			if err = ops.delete(ctx, obj); err == nil {
 				err = ops.create(ctx, w)
 			}
-		case !slices.Equal(*ops.subjects(obj), *ops.subjects(w)) || !sameMeta(*ops.meta(obj), *ops.meta(w)):
+		case !ops.same(obj, w) || !sameMeta(*ops.meta(obj), *ops.meta(w)):
 			m, wm := ops.meta(obj), ops.meta(w)
-			*ops.subjects(obj), m.Labels, m.Annotations = *ops.subjects(w), wm.Labels, wm.Annotations
+			ops.set(obj, w)
+			m.Labels, m.Annotations = wm.Labels, wm.Annotations
 			err = ops.update(ctx, obj)
 		}
-		note(owner[ownerPrefix+key], kind+"/"+key, err)
+		note(key, kind+"/"+key, err)
 	}
 	for _, key := range slices.Sorted(maps.Keys(want)) {
-		note(owner[ownerPrefix+key], kind+"/"+key, ops.create(ctx, want[key]))
+		note(key, kind+"/"+key, ops.create(ctx, want[key]))
 	}
 }
 
@@ -494,6 +653,21 @@ func (r *Reconciler) ManagedObjects(ctx context.Context) ([]string, error) {
 	}
 	for _, x := range rbs.Items {
 		out = append(out, "RoleBinding/"+x.Namespace+"/"+x.Name)
+	}
+	sel.LabelSelector = kube.CustomRoleSelector() + "," + kube.LabelInstance + "=" + instance
+	crs, err := r.kc.RBAC.ClusterRoles().List(ctx, sel)
+	if err != nil {
+		return nil, err
+	}
+	for _, x := range crs.Items {
+		out = append(out, "ClusterRole/"+x.Name)
+	}
+	rs, err := r.kc.RBAC.Roles("").List(ctx, sel)
+	if err != nil {
+		return nil, err
+	}
+	for _, x := range rs.Items {
+		out = append(out, "Role/"+x.Namespace+"/"+x.Name)
 	}
 	return out, nil
 }

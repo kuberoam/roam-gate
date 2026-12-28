@@ -582,6 +582,7 @@ const (
 const (
 	ScopeCluster    = "cluster"
 	ScopeNamespaces = "namespaces"
+	ScopeRole       = "role" // wherever its custom role applies
 )
 
 // Binding grants a role to a subject, cluster-wide or in some namespaces.
@@ -675,6 +676,9 @@ const (
 	ActionBindingCreate  = "binding.create"
 	ActionBindingUpdate  = "binding.update"
 	ActionBindingDelete  = "binding.delete"
+	ActionRoleCreate     = "role.create"
+	ActionRoleUpdate     = "role.update"
+	ActionRoleDelete     = "role.delete"
 	ActionSessionRevoke  = "session.revoke"
 	ActionGroupJoin      = "group.join"
 	ActionGroupLeave     = "group.leave"

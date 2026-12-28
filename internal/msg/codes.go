@@ -81,6 +81,22 @@ const (
 	LockFailed         Code = "binding.lockFailed"
 )
 
+// Custom roles.
+const (
+	RoleNameRequired   Code = "role.nameRequired"
+	RoleNameTaken      Code = "role.nameTaken"
+	RoleInUse          Code = "role.inUse"
+	RoleUnknown        Code = "role.unknown"
+	RoleCanUnknown     Code = "role.canUnknown"
+	RoleNeedsNamespace Code = "role.needsNamespace"
+	RolePatternInvalid Code = "role.patternInvalid"
+	RoleTooManyPattern Code = "role.tooManyPatterns"
+	RoleNotPerApp      Code = "role.notPerApp"
+	RoleNoMatch        Code = "role.noMatch"
+	RoleSyncFailed     Code = "role.syncFailed"
+	RoleAppsFailed     Code = "role.appsFailed"
+)
+
 // Sign-in pages.
 const (
 	PageTitleSignIn      Code = "page.titleSignIn"

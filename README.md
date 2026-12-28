@@ -69,7 +69,7 @@ kubectl -n roam-system get secret roam-gate-secrets -o jsonpath='{.data.admin-to
 
 ### What Gate may do in your cluster
 
-Gate's ClusterRole lets it **impersonate** users and groups, **manage RoleBindings / ClusterRoleBindings** and **bind ClusterRoles**, list namespaces, and list and watch ClusterRoles. That is powerful — whoever administers Gate can grant any role — so protect the admin token and choose `admins.*` carefully. Gate only ever changes bindings it created.
+Gate's ClusterRole lets it **impersonate** users and groups, **manage RoleBindings / ClusterRoleBindings** **bind ClusterRoles**, **write Roles / ClusterRoles** (for [custom roles](#custom-roles); `escalate`, so it can write rules it doesn't hold itself), watch namespaces, and list and watch workloads and pods by name while a role limited to some apps exists. That is powerful — whoever administers Gate can grant any role — so protect the admin token and choose `admins.*` carefully. Gate only ever changes bindings and roles it created.
 
 ### One Gate per cluster
 
@@ -124,6 +124,31 @@ With `scope: namespaces` the API server refuses lists and watches across all nam
 
 On EKS clusters that use access entries instead of `aws-auth`, Roam adds the access entry with your AWS credentials; Gate still manages the RBAC side.
 
+### Custom roles
+
+A custom role says what people may do and where, by name or by pattern:
+
+```json
+{ "name": "Payments on-call", "can": ["exec", "restart"],
+  "namespaces": ["payments", "payments-.*"], "exceptNamespaces": ["payments-prod"],
+  "apps": ["api", "worker-.*"], "exceptApps": [] }
+```
+
+Create it with `POST /api/v1/roles`, then grant it like any role: `"role": "custom:<id>", "scope": "role"`. Patterns are [RE2](https://github.com/google/re2/wiki/Syntax) regular expressions that must match the whole name, so a plain name matches only itself. Kubernetes RBAC has no patterns: Gate expands them into Roles and RoleBindings, and again when a namespace or an app appears. `.*` never covers `kube-*` namespaces or Gate's own; write one out to include it.
+
+| `can` | Allows |
+| ----- | ------ |
+| *(always)* | Reading, and logs. Not Secrets |
+| `exec`, `portforward` | A shell in containers; port-forward to pods |
+| `restart` | Deleting and evicting pods, scaling |
+| `deploy` | Changing workloads (includes `restart`). Whoever can change a workload can make it mount any Secret of its namespace |
+| `config` | Changing config maps, services and ingresses |
+| `secrets`, `secretsWrite` | Reading Secrets; changing them too |
+
+With `apps` (or `exceptApps`) the role covers only those: an app is a Deployment, StatefulSet, DaemonSet, CronJob or Job by name, with its pods. Some limits come from RBAC, which can't filter a list by name or tie a config map to an app: such a role still lists the namespace's other workloads, pods (their specs and environment included), services and events, but doesn't read their logs; it reads no config maps, can't create workloads, and `config`, `secrets` and `secretsWrite` are refused. A new pod is covered about a second after it appears.
+
+`POST /api/v1/roles/preview` takes the same body and answers with the namespaces and apps it matches now.
+
 ### Gate's own groups
 
 Besides groups from a sign-in provider, every Gate has 4 of its own — `roam-gate:developer`, `roam-gate:techlead`, `roam-gate:admin` and `roam-gate:cluster-admin` — already bound to the matching role, cluster-wide (the install seeds these 4 bindings, visible and editable like any other). Add someone to one with `PUT /api/v1/local-groups/{group}/members/{user}` (`{group}` is the short name — `developer`, `techlead`, `admin` or `cluster-admin` — `{user}` their Gate user ID) and they get that role at their next sign-in, with no binding to create by hand; `DELETE` the same path removes them. `GET /api/v1/local-groups` lists all 4 with their role and current members. Like any other group, membership is only read again at sign-in — not mid-session.
@@ -159,6 +184,7 @@ All endpoints take `Authorization: Bearer <token>` (or `X-Roam-Gate-Token: <toke
 | `GET /api/v1/users` · `PATCH /api/v1/users/{id}` (`{"disabled":true}`) · `GET /api/v1/groups` | People who signed in |
 | `GET /api/v1/local-groups` · `PUT/DELETE /api/v1/local-groups/{group}/members/{user}` | Gate's own 4 groups and their members |
 | `GET/POST /api/v1/bindings` · `PUT/DELETE /api/v1/bindings/{id}` | Permissions |
+| `GET/POST /api/v1/roles` · `PUT/DELETE /api/v1/roles/{id}` · `POST /api/v1/roles/preview` | Custom roles; one still granted can't be deleted (409) |
 | `GET /api/v1/sessions` · `DELETE /api/v1/sessions/{id}` | Active sessions |
 | `GET /api/v1/audit?user=&kind=&verb=&namespace=&resource=&q=&denied=true&since=&until=&before=&limit=` | Audit trail |
 | `GET /api/v1/cluster/roles` · `GET /api/v1/cluster/namespaces` · `GET /api/v1/status` | Cluster info, reconcile status |

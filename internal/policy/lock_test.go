@@ -25,7 +25,7 @@ func TestSecondGateStandsBy(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { stB.Close() })
-	b := New(&kube.Client{RBAC: cs.RbacV1(), Core: cs.CoreV1(), WatchListSemantics: cs}, stB, time.Minute, "https://other.test")
+	b := New(&kube.Client{RBAC: cs.RbacV1(), Core: cs.CoreV1(), WatchListSemantics: cs}, stB, time.Minute, "https://other.test", "roam-system")
 
 	stA.SaveBinding(ctx, &store.Binding{ID: "a1", SubjectKind: store.SubjectUser, Subject: "alice@corp.com", Role: "view", Scope: store.ScopeCluster})
 	stB.SaveBinding(ctx, &store.Binding{ID: "b1", SubjectKind: store.SubjectUser, Subject: "bob@corp.com", Role: "edit", Scope: store.ScopeCluster})
